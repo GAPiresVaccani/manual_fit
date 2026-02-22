@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+
+from scipy.io import loadmat
+from scipy.signal import butter, filtfilt, hilbert, windows
+from scipy.optimize import minimize
+
+
+# ============================================================
+#                         INPUTS
+# ============================================================
+
+MAT_PATH = r".\dadosdeshots\sxr_shot28000.mat"
+CHANNEL_1BASED = 10
+
+# wins = [t_fit1, tPrec, t_fit2]
+WINS = np.array([
+    [0.059458, 0.059696, 0.059786],
+    [0.062002, 0.062250, 0.062372],
+    [0.069286, 0.069544, 0.069638],
+    [0.073296, 0.073550, 0.073710],
+    [0.080500, 0.080810, 0.080900],
+    [0.074250, 0.074620, 0.074688],
+    [0.085532, 0.085848, 0.085952],
+    [0.097106, 0.097384, 0.097460],
+    [0.051106, 0.051394, 0.051472],
+    [0.052198, 0.052434, 0.052544],
+    [0.052198, 0.052434, 0.052546],
+    [0.059440, 0.059712, 0.059790],
+    [0.062002, 0.062274, 0.062366],
+    [0.071036, 0.071288, 0.071410],
+    [0.079142, 0.079386, 0.079532],
+    [0.079634, 0.079874, 0.079990],
+    [0.081048, 0.081280, 0.081398],
+    [0.082850, 0.083168, 0.083246],
+    [0.085532, 0.085808, 0.085952],
+    [0.086966, 0.087226, 0.087328],
+], dtype=float)
+
+# Plot estilo MATLAB
+PAD_BEFORE_S = 0.60e-3
+PAD_AFTER_S  = 0.60e-3
+PLOT_ALL_AT_ONCE = True        # abre tudo de uma vez (sem pause/ENTER)
+DRAW_TPREC = True              # desenha linha verde em tPrec
+SAVE_PNG = False               # se True, salva PNG de cada janela
+OUT_DIR = r".\out_fit_python"   # usado se SAVE_PNG=True
+
+# Fit options (igual ao seu MATLAB)
+USE_PRECURSOR_COLUMN = True  # usa tPrec para iniciar o trecho "late" (FFT/envelope)
+USE_WEIGHTED_SSE = True
+W_END_BOOST = 20.0
+W_POWER = 3.0
+
+# FFT / banda
+FMIN = 1e3
+FMAX = 80e3
+BP_FRAC = 0.30
+
+# bounds no fit
+GMIN = -3e5
+GMAX =  3e5
+
+# Multi-start
+N_STARTS = 18
+PHASE_GRID = np.linspace(-180, 180, 6)  # deg
+
+# “late” para chutes (evita ficar microscópico)
+LATE_MIN_PTS = 80     # mínimo de pontos para FFT/envelope; se menor, cai pro fallback 0.65*L
+
+# Flags (diagnóstico automático)
+FLAG_SPEC_SCORE_MIN = 3.5     # se spec_score < isso => suspeito
+FLAG_AEND_K_RMSE = 0.8        # se A_end < k*rmse => suspeito
+FLAG_F_NEAR_BOUND_FRAC = 0.02 # se f_fit estiver a <2% do bound => suspeito
+FLAG_G_NEAR_BOUND_FRAC = 0.02 # se g_fit estiver a <2% do bound => suspeito
+
+
+# ============================================================
+#                  LOAD + MODELO + HELPERS
+# ============================================================
+
+def load_sxr_mat(path):
+    S = loadmat(path, squeeze_me=True, struct_as_record=False)
+    if "out" not in S:
+        raise ValueError("Arquivo .mat não tem variável 'out'.")
+    out = S["out"]
+    t = np.asarray(out.t, dtype=float).ravel()
+    sxr = np.asarray(out.sxr, dtype=float)
+    return t, sxr
+
+def model_from_params(y0, a, A, f, ph_deg, g, tau):
+    return y0 + a*tau + A*np.cos(2*np.pi*f*tau - ph_deg*np.pi/180.0) * np.exp(g*tau)
+
+def sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+def invsig(s):
+    s = np.clip(s, 1e-12, 1.0-1e-12)
+    return np.log(s/(1.0-s))
+
+def pack_u(y0, a, A, f, ph, g, fmin, fmax, gmin, gmax):
+    logA = np.log(max(A, 1e-12))
+    uf = invsig((f - fmin) / (fmax - fmin))
+    ug = invsig((g - gmin) / (gmax - gmin))
+    uph = np.arctanh(np.clip(ph/180.0, -0.999, 0.999))
+    return np.array([y0, a, logA, uf, uph, ug], dtype=float)
+
+def unpack_u(u, fmin, fmax, gmin, gmax):
+    y0 = float(u[0]); a = float(u[1])
+    A  = float(np.exp(u[2]))
+    f  = float(fmin + (fmax-fmin)*sigmoid(u[3]))
+    ph = float(180.0*np.tanh(u[4]))
+    g  = float(gmin + (gmax-gmin)*sigmoid(u[5]))
+    return y0, a, A, f, ph, g
+
+def obj_u(u, tau, y, w, fmin, fmax, gmin, gmax):
+    y0, a, A, f, ph, g = unpack_u(u, fmin, fmax, gmin, gmax)
+    yhat = model_from_params(y0, a, A, f, ph, g, tau)
+    r = y - yhat
+    J = np.sum((w*r)**2)
+    J = J + 0.01*(A**2)  # penalidade leve
+    if not np.isfinite(J):
+        return 1e99
+    return float(J)
+
+def make_end_weights(tau, boost, pw):
+    x = tau - np.min(tau)
+    x = x / (np.max(x) + 1e-30)
+    return 1.0 + (boost-1.0)*(x**pw)
+
+def make_precursor_weights(tau, tau_prec, boost, pw):
+    x = tau - tau_prec
+    x[x < 0] = 0.0
+    x = x / (np.max(x) + 1e-30)
+    return 1.0 + (boost-1.0)*(x**pw)
+
+def fft_peak_and_score(y, fs, fmin, fmax):
+    y = np.asarray(y, dtype=float).ravel()
+    y = y - np.mean(y)
+    n = len(y)
+    if n < 32:
+        return np.nan, np.nan
+    y = y * windows.hann(n, sym=False)
+    nfft = int(2**np.ceil(np.log2(n)))
+    Y = np.fft.rfft(y, n=nfft)
+    P = np.abs(Y)
+    f = np.fft.rfftfreq(nfft, d=1.0/fs)
+    band = (f >= fmin) & (f <= fmax)
+    if not np.any(band):
+        return np.nan, np.nan
+    Pb = P[band]
+    fb = f[band]
+    imax = int(np.argmax(Pb))
+    f0 = float(fb[imax])
+    spec = float(Pb[imax] / (np.median(Pb) + 1e-30))
+    return f0, spec
+
+def bandpass_around_f0(y, fs, f0, frac=0.30, order=4):
+    y = np.asarray(y, dtype=float).ravel()
+    if not np.isfinite(f0) or f0 <= 0:
+        return y
+    f1 = max(5.0, (1.0-frac)*f0)
+    f2 = min(0.45*fs, (1.0+frac)*f0)
+    if f2 <= f1:
+        return y
+    b, a = butter(order, [f1/(fs/2.0), f2/(fs/2.0)], btype="bandpass")
+    return filtfilt(b, a, y)
+
+def g0_from_envelope(tau0, ybp):
+    env = np.abs(hilbert(ybp))
+    env = np.maximum(env, np.min(env[env > 0])*1e-3 + 1e-30)
+    thr = np.median(env) + 0.3*np.std(env)
+    mask = env > thr
+    if np.sum(mask) < 12:
+        mask = np.ones_like(env, dtype=bool)
+    X = np.column_stack([np.ones(np.sum(mask)), tau0[mask]])
+    b, *_ = np.linalg.lstsq(X, np.log(env[mask]), rcond=None)
+    g0 = float(b[1])
+    Aenv0 = float(np.exp(b[0]))
+    return g0, Aenv0
+
+
+# ============================================================
+#                     FIT POR JANELA
+# ============================================================
+
+def fit_one_window(t, yAll, win, fs):
+    t1, tprec, t2 = win
+    idx = (t >= t1) & (t <= t2)
+    if np.sum(idx) < 150:
+        return None, "janela_curta"
+
+    tt = t[idx]
+    yy = yAll[idx]
+    t0 = t1
+    tau = tt - t0
+    L = len(tt)
+
+    # pesos
+    if USE_WEIGHTED_SSE:
+        if USE_PRECURSOR_COLUMN and (tprec > t1) and (tprec < t2):
+            w = make_precursor_weights(tau, tprec - t0, W_END_BOOST, W_POWER)
+        else:
+            w = make_end_weights(tau, W_END_BOOST, W_POWER)
+    else:
+        w = np.ones_like(tau)
+
+    # baseline linear (primeiros 40%)
+    nLin = max(50, int(round(0.40*L)))
+    nLin = min(nLin, L)
+    X = np.column_stack([np.ones(nLin), tau[:nLin]])
+    b, *_ = np.linalg.lstsq(X, yy[:nLin], rcond=None)
+    y0_0 = float(b[0])
+    a0   = float(b[1])
+
+    # "late" para FFT/envelope
+    if USE_PRECURSOR_COLUMN and (tprec > t1) and (tprec < t2):
+        iLate = int(np.searchsorted(tt, tprec))
+        if iLate < 0 or iLate >= L:
+            iLate = int(round(0.65*L))
+    else:
+        iLate = int(round(0.65*L))
+    iLate = max(0, min(iLate, L-1))
+
+    # se ficou curto demais, cai pro fallback
+    if (L - iLate) < LATE_MIN_PTS:
+        iLate = int(round(0.65*L))
+        iLate = max(0, min(iLate, L-1))
+
+    tauLate  = tau[iLate:]
+    yLateDet = yy[iLate:] - (y0_0 + a0*tauLate)
+
+    f0, spec_score = fft_peak_and_score(yLateDet, fs, FMIN, FMAX)
+    if not np.isfinite(f0) or f0 <= 0:
+        f0 = 2e4
+
+    ybp = bandpass_around_f0(yLateDet, fs, f0, frac=BP_FRAC, order=4)
+    tauLate0 = tauLate - tauLate[0]
+    g0, Aenv0 = g0_from_envelope(tauLate0, ybp)
+    if not np.isfinite(g0):
+        g0 = 2e4
+    g0 = float(np.clip(g0, -2e5, 2e5))
+    A0 = max(1e-6, 0.8*Aenv0)
+
+    g0_list = np.unique(np.array([g0, 0.5*g0, 1.5*g0, 2e4, -2e4], dtype=float))
+
+    best = dict(J=np.inf, u=None, rmse=np.inf, p=None)
+
+    starts = 0
+    for ph_try in PHASE_GRID:
+        for gg in g0_list:
+            starts += 1
+            if starts > N_STARTS:
+                break
+
+            u0 = pack_u(y0_0, a0, A0, f0, ph_try, gg, FMIN, FMAX, GMIN, GMAX)
+
+            res = minimize(
+                obj_u, u0,
+                args=(tau, yy, w, FMIN, FMAX, GMIN, GMAX),
+                method="Nelder-Mead",
+                options=dict(maxiter=30000, maxfev=250000, xatol=1e-10, fatol=1e-10, disp=False)
+            )
+
+            uFit = res.x
+            y0, a, A, f, ph, g = unpack_u(uFit, FMIN, FMAX, GMIN, GMAX)
+            yHat = model_from_params(y0, a, A, f, ph, g, tau)
+            r = yy - yHat
+            J = float(np.sum((w*r)**2))
+            rmse = float(np.sqrt(np.mean(r**2)))
+
+            if J < best["J"]:
+                best.update(J=J, u=uFit, rmse=rmse, p=(y0, a, A, f, ph, g))
+
+        if starts > N_STARTS:
+            break
+
+    y0, a, A, f, ph, g = best["p"]
+    yHat = model_from_params(y0, a, A, f, ph, g, tau)
+    rmse = best["rmse"]
+
+    tau_end = float(np.max(tau))
+    A_end = float(abs(A) * np.exp(g * tau_end))
+
+    return dict(
+        t_fit1=float(t1), t_prec=float(tprec), t_fit2=float(t2),
+        tt=tt, yy=yy, tau=tau,
+        f0=float(f0), spec_score=float(spec_score),
+        y0=float(y0), a=float(a), A=float(A),
+        f=float(f), ph=float(ph), g=float(g),
+        rmse=float(rmse), A_end=float(A_end),
+        yHat=yHat
+    ), None
+
+
+# ============================================================
+#                       FLAGS + PLOT
+# ============================================================
+
+def check_flag(res):
+    reasons = []
+
+    if np.isfinite(res["spec_score"]) and (res["spec_score"] < FLAG_SPEC_SCORE_MIN):
+        reasons.append(f"spec_score<{FLAG_SPEC_SCORE_MIN:g}")
+
+    if np.isfinite(res["A_end"]) and np.isfinite(res["rmse"]):
+        if res["A_end"] < FLAG_AEND_K_RMSE * res["rmse"]:
+            reasons.append(f"A_end<{FLAG_AEND_K_RMSE:g}*rmse")
+
+    # f perto do bound
+    spanf = (FMAX - FMIN)
+    if spanf > 0:
+        if (res["f"] - FMIN) < FLAG_F_NEAR_BOUND_FRAC * spanf:
+            reasons.append("f near fMin")
+        if (FMAX - res["f"]) < FLAG_F_NEAR_BOUND_FRAC * spanf:
+            reasons.append("f near fMax")
+
+    # g perto do bound
+    spang = (GMAX - GMIN)
+    if spang > 0:
+        if (res["g"] - GMIN) < FLAG_G_NEAR_BOUND_FRAC * spang:
+            reasons.append("g near gMin")
+        if (GMAX - res["g"]) < FLAG_G_NEAR_BOUND_FRAC * spang:
+            reasons.append("g near gMax")
+
+    return (len(reasons) > 0), reasons
+
+
+def plot_window_like_matlab(k, t, yAll, res, flagged=False, flag_reasons=None):
+    t1 = res["t_fit1"]; t2 = res["t_fit2"]; tp = res["t_prec"]
+    tt = res["tt"]; yHat = res["yHat"]
+
+    tL = max(t[0], t1 - PAD_BEFORE_S)
+    tR = min(t[-1], t2 + PAD_AFTER_S)
+    idx_ctx = (t >= tL) & (t <= tR)
+
+    fig = plt.figure(figsize=(9.8, 5.5))
+    ax = fig.add_subplot(1, 1, 1)
+
+    ax.plot(t[idx_ctx], yAll[idx_ctx], "k-", lw=1.0, label="sinal (contexto)")
+    ax.axvline(t1, color="b", ls="--", lw=1.2, label="fit ini")
+    ax.axvline(t2, color="b", ls="--", lw=1.2, label="fit fim")
+    if DRAW_TPREC:
+        ax.axvline(tp, color="g", ls="--", lw=1.1, label="tPrec")
+    ax.plot(tt, yHat, color=(0.8, 0.0, 0.8), lw=2.0, label="fit")
+
+    title = f"Janela {k} | refined | t0=t_fit1"
+    if flagged:
+        title += "  [FLAG]"
+    ax.set_title(title)
+
+    ax.set_xlabel("t (s)")
+    ax.set_ylabel("SXR")
+    ax.grid(True, alpha=0.35)
+    ax.legend(loc="best")
+
+    if flagged and flag_reasons:
+        txt = " ; ".join(flag_reasons)
+        ax.text(0.02, 0.02, txt, transform=ax.transAxes, fontsize=9,
+                bbox=dict(boxstyle="round", facecolor="white", alpha=0.85))
+
+    fig.tight_layout()
+    return fig
+
+
+# ============================================================
+#                          RUN
+# ============================================================
+
+def main():
+    if not os.path.exists(MAT_PATH):
+        raise FileNotFoundError(f"Não achei o .mat em: {MAT_PATH}")
+
+    if SAVE_PNG:
+        os.makedirs(OUT_DIR, exist_ok=True)
+
+    t, sxr = load_sxr_mat(MAT_PATH)
+    if CHANNEL_1BASED < 1 or CHANNEL_1BASED > sxr.shape[1]:
+        raise ValueError(f"Canal inválido: {CHANNEL_1BASED}. Shot tem {sxr.shape[1]} canais.")
+
+    yAll = sxr[:, CHANNEL_1BASED-1]
+    dt = float(np.median(np.diff(t)))
+    fs = 1.0/dt
+
+    print(f"Shot 28000 | canal {CHANNEL_1BASED} | dt={dt:.3e} s | Fs={fs/1e3:.1f} kHz\n")
+
+    results = []
+    figs = []
+
+    for k, win in enumerate(WINS, start=1):
+        res, err = fit_one_window(t, yAll, win, fs)
+        if err or res is None:
+            print(f"Janela {k}: PULEI ({err})\n")
+            continue
+
+        flagged, reasons = check_flag(res)
+
+        print(f"Janela {k} (refined){' [FLAG]' if flagged else ''}")
+        print(f"  [t_fit1, t_fit2]=[{res['t_fit1']:.6f}, {res['t_fit2']:.6f}] | t0=t_fit1")
+        if USE_PRECURSOR_COLUMN:
+            print(f"  tPrec={res['t_prec']:.6f}")
+        print(f"  f0={res['f0']:.4g} Hz | spec_score={res['spec_score']:.3g}")
+        print(f"  f_fit={res['f']:.4g} Hz | g_fit={res['g']:.4g} 1/s ({res['g']/1e5:.3g} x1e5)")
+        print(f"  A={res['A']:.4g} | rmse={res['rmse']:.4g} | A_end={res['A_end']:.4g}")
+        if flagged:
+            print(f"  motivos: {', '.join(reasons)}")
+        print()
+
+        results.append(res)
+
+        fig = plot_window_like_matlab(k, t, yAll, res, flagged=flagged, flag_reasons=reasons)
+        try:
+            fig.canvas.manager.set_window_title(f"Janela {k}")
+        except Exception:
+            pass
+
+        if SAVE_PNG:
+            fig.savefig(os.path.join(OUT_DIR, f"window_{k:02d}.png"), dpi=160)
+
+        figs.append(fig)
+
+    # resumo final
+    if results:
+        gvals = np.array([r["g"] for r in results], float)
+        print("==================== RESUMO FINAL (g) ====================")
+        print(f"n = {len(gvals)}")
+        if len(gvals) >= 2:
+            print(f"mean={np.mean(gvals):.4g} | std={np.std(gvals, ddof=1):.4g} (1/s)")
+        else:
+            print(f"mean={np.mean(gvals):.4g} | std=NaN (1/s)")
+        print(f"median={np.median(gvals):.4g}")
+        print(f"em 1e5: mean={np.mean(gvals)/1e5:.3g} | median={np.median(gvals)/1e5:.3g}")
+        print("==========================================================")
+    else:
+        print("Nenhuma janela foi ajustada com sucesso.")
+
+    # abre tudo de uma vez
+    if PLOT_ALL_AT_ONCE:
+        plt.show()
+
+
+if __name__ == "__main__":
+    main()
